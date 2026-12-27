@@ -1,0 +1,25 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# build output
+.next/
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# env & secrets (never commit — the VM holds real values)
+.env
+.env.local
+.env.*.local
+secrets/
+*.pem
+*.key
+
+# runtime noise
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+coverage/

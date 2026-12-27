@@ -1,0 +1,238 @@
+# =============================================================================
+# OMNITRIX platform — Docker Compose stack
+# Target host: omnitrix-dashboard 192.168.1.25 (Ubuntu 24.04 LXD VM, 6 vCPU / 12 GiB)
+#
+# READ THIS BEFORE CHANGING PORTS:
+#   The host already runs NATIVE systemd services on 80 (nginx), 3000 (Grafana),
+#   5432 (host Postgres) and 8000 (legacy FastAPI). This file must never bind
+#   those. Traefik therefore publishes 8081 (not 80) and Postgres publishes
+#   5433 (not 5432). See README-DEPLOY.md for the switch-to-80 procedure.
+#
+# Usage:  cp .env.example .env   (then edit)   |   make up
+# =============================================================================
+
+# Explicit project name -> deterministic volume/network names
+# (omnitrix_pgdata, omnitrix_audit) instead of inheriting the directory name.
+name: omnitrix
+
+# Bounded logs: a chatty API on a 96 GB disk will otherwise fill it in weeks.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # Edge gateway. Terminates HTTP, routes by path, applies headers/rate-limit.
+  # No business logic, no credentials.
+  # ---------------------------------------------------------------------------
+  traefik:
+    # v3.5, not v3.2: 3.2.5's bundled Go docker client keeps negotiating API
+    # 1.24 and Docker 29 rejects anything below 1.40, so the provider never
+    # discovers containers and every route 404s. Setting DOCKER_API_VERSION in
+    # the environment does NOT help — 3.2 ignores it. 3.5 negotiates correctly.
+    image: traefik:v3.5
+    container_name: omnitrix-traefik
+    restart: unless-stopped
+    environment:
+      # Docker Engine 29 refuses any API version below 1.40, while Traefik v3.2's
+      # bundled Go docker client still negotiates down to 1.24. Without this the
+      # provider fails on every poll ("client version 1.24 is too old") and every
+      # router comes back 404 — the containers are fine, nothing is discovered.
+      DOCKER_API_VERSION: "1.44"
+    command:
+      - --global.checknewversion=false          # no outbound calls on an air-gap-friendly box
+      - --global.sendanonymoususage=false
+      - --log.level=INFO
+      - --accesslog=true
+
+      # Dashboard is enabled but deliberately NOT routed and NOT published.
+      # It would expose every route/topology to the LAN; reach it with
+      # `docker compose exec traefik traefik healthcheck` or an SSH tunnel to :8080.
+      - --api.dashboard=true
+
+      - --entrypoints.web.address=:80            # host 8081 -> container 80
+      # 8443 is declared so TLS routers can be switched on later without
+      # touching port mappings. Nothing routes to it until the ACME block in
+      # traefik/dynamic.yml is enabled.
+      - --entrypoints.websecure.address=:8443
+
+      # Docker provider DISABLED on purpose. Engine 29 rejects API < 1.40 and
+      # Traefik's provider sends 1.24 regardless of DOCKER_API_VERSION (tested on
+      # 3.2.5 and 3.5.6), so it only produced a retry loop and 404s. Routing is
+      # declared in traefik/dynamic.yml against stable bridge DNS names.
+      - --providers.docker=false
+
+      # File provider: middlewares (security headers, rate-limit, compress)
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+
+      - --ping=true                              # /ping on the internal admin port
+    ports:
+      # 8081 and not 80: nginx holds 80 on this host today. 8081 lets the new
+      # stack come up beside the old one and be tested before any cutover.
+      - "8081:80"
+      - "8443:8443"
+    volumes:
+      # Read-only socket: Traefik only needs to watch container labels.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic/dynamic.yml:ro
+    networks:
+      - omnitrix
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Platform database. A container, not the host's Postgres, so the whole
+  # platform can be dropped without touching the legacy omnitrix database.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: omnitrix-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: omnitrix_platform
+      POSTGRES_USER: omnitrix
+      # No secret in this file. Compose refuses to start if .env is missing it.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required — copy .env.example to .env and set it}
+    ports:
+      # Bound to loopback ONLY, host port 5433 (the host's own Postgres owns
+      # 5432). Never 0.0.0.0: the DB must not be reachable from the LAN.
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # 256 MB shared memory for parallel queries and sorts; the default 64 MB
+    # causes "could not resize shared memory segment" under moderate load.
+    shm_size: 256mb
+    networks:
+      - omnitrix
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U omnitrix -d omnitrix_platform"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Control API (Fastify). Internal only — reachable via Traefik at /api.
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      # Context is the platform root, not ./api: src/db.ts imports ../../db/schema.ts
+      # and esbuild needs that file present at build time. The Dockerfile copies
+      # api/ into /app and db/ into /db so the relative import resolves.
+      context: .
+      dockerfile: api/Dockerfile
+    container_name: omnitrix-api
+    restart: unless-stopped
+    env_file:
+      - .env                     # DATABASE_URL, JWT_SECRET, LiteLLM/Prometheus/LXD config
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Not published to the host on purpose: only Traefik talks to it.
+    expose:
+      - "8080"
+    # Hard ceiling so a runaway request cannot starve Grafana/Prometheus.
+    # Measured RSS is ~120 MB; 512m leaves room for spikes without inviting OOM.
+    mem_limit: 512m
+    volumes:
+      # Append-only audit log, exported as JSONL by the API.
+      - audit:/var/lib/omnitrix/audit
+      # LXD client cert/key. Create ./secrets/lxd on the host and drop
+      # lxd-client.crt + lxd-client.key there (paths come from .env).
+      - ./secrets/lxd:/etc/omnitrix:ro
+      # SSH key for the node whose LXD API stays auth=untrusted (node4). Mounted
+      # at the runtime user's home so plain `ssh amd@<host> lxc ...` resolves it.
+      - ./secrets/ssh:/home/node/.ssh:ro
+    networks:
+      - omnitrix
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=omnitrix"
+      # Anything under /api -> Fastify. Higher priority than the web catch-all.
+      - "traefik.http.routers.omnitrix-api.rule=PathPrefix(`/api`)"
+      - "traefik.http.routers.omnitrix-api.entrypoints=web"
+      - "traefik.http.routers.omnitrix-api.priority=100"
+      - "traefik.http.routers.omnitrix-api.middlewares=omnitrix-security-headers@file,omnitrix-api-ratelimit@file,omnitrix-compress@file"
+      - "traefik.http.services.omnitrix-api.loadbalancer.server.port=8080"
+    healthcheck:
+      # /api/health reports DB + LiteLLM + Prometheus. A red healthcheck means
+      # "not ready to serve", not "restart me" — Docker does not restart on it.
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8080/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Web (Next.js 15 standalone). UI + BFF; talks to api over the bridge only.
+  # ---------------------------------------------------------------------------
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: omnitrix-web
+    restart: unless-stopped
+    env_file:
+      - .env                     # supplies NEXTAUTH_SECRET
+    environment:
+      # Explicit, and wins over env_file: inside the bridge the hostname is `api`.
+      API_BASE_URL: http://api:8080
+      NODE_ENV: production
+      # .env carries PORT=8080 for the control API, and env_file would hand that
+      # to Next.js too — the standalone server binds $PORT, so it came up on 8080
+      # and every Traefik route (expecting 3000) returned 404. Pin it here.
+      PORT: "3000"
+    depends_on:
+      api:
+        # service_started, NOT service_healthy: /api/health folds in LiteLLM and
+        # Prometheus (CONTRACTS §C), so a control-node outage would leave `api`
+        # unhealthy and web would never be created at all. Web tolerates a few
+        # seconds of 5xx on a cold boot; it does not tolerate being unstartable.
+        condition: service_started
+    expose:
+      - "3000"
+    # Next.js standalone measured ~380 MB; 768m covers peak render + image cache.
+    mem_limit: 768m
+    networks:
+      - omnitrix
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=omnitrix"
+      # Catch-all: everything not matched by the /api router.
+      - "traefik.http.routers.omnitrix-web.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.omnitrix-web.entrypoints=web"
+      - "traefik.http.routers.omnitrix-web.priority=1"
+      - "traefik.http.routers.omnitrix-web.middlewares=omnitrix-security-headers@file,omnitrix-compress@file"
+      - "traefik.http.services.omnitrix-web.loadbalancer.server.port=3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/ || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+
+networks:
+  omnitrix:
+    driver: bridge
+    # Explicit `name:` = the real docker network is `omnitrix`, not the
+    # project-prefixed `omnitrix_omnitrix`. Traefik's --providers.docker.network
+    # and the per-service traefik.docker.network labels match on the FULL
+    # network name, so without this they silently fall back to "first network
+    # found" and break the moment a second network is attached.
+    name: omnitrix
+
+volumes:
+  pgdata:
+  audit:

@@ -1,0 +1,126 @@
+# =============================================================================
+# Traefik dynamic configuration — middlewares only.
+# Loaded by the file provider (--providers.file.directory=/etc/traefik/dynamic).
+# No routers here: routing lives in docker-compose labels.
+# No TLS section: LAN HTTP for now. See the commented ACME block at the bottom.
+# =============================================================================
+
+http:
+  # Routers live here, not in container labels. Docker Engine 29 refuses any API
+  # below 1.40 while Traefik's docker provider keeps sending 1.24 (verified on
+  # both 3.2.5 and 3.5.6), so label discovery never populates and every request
+  # 404s. The file provider is deterministic, and the backend DNS names are
+  # stable on the `omnitrix` bridge, so nothing is lost by routing here.
+  routers:
+    # The web app's own BFF routes must win over the API. The browser posts the
+    # login form to /api/auth/login; without this router Traefik sends it to
+    # Fastify, which answers with a token but never sets the web's `omx_token`
+    # cookie — so the browser stayed logged-out and every page bounced to /login.
+    omnitrix-web-bff:
+      rule: "PathPrefix(`/api/auth`) || PathPrefix(`/api/deploy`) || PathPrefix(`/api/keys`) || PathPrefix(`/api/audit`)"
+      entryPoints: [web]
+      service: omnitrix-web
+      priority: 200
+      middlewares: [omnitrix-security-headers, omnitrix-compress]
+
+    omnitrix-api:
+      rule: "PathPrefix(`/api`)"
+      entryPoints: [web]
+      service: omnitrix-api
+      priority: 100
+      middlewares: [omnitrix-security-headers, omnitrix-api-ratelimit, omnitrix-compress]
+
+    omnitrix-web:
+      # Catch-all, lowest priority, so /api always wins.
+      rule: "PathPrefix(`/`)"
+      entryPoints: [web]
+      service: omnitrix-web
+      priority: 1
+      middlewares: [omnitrix-security-headers, omnitrix-compress]
+
+  services:
+    omnitrix-api:
+      loadBalancer:
+        servers:
+          - url: "http://api:8080"
+
+    omnitrix-web:
+      loadBalancer:
+        servers:
+          - url: "http://web:3000"
+
+  middlewares:
+
+    # Applied to every route. HSTS is intentionally absent: over plain HTTP it
+    # would pin browsers to https://192.168.1.25, which we do not serve yet.
+    # Enable strict-transport-security only once TLS is live on :8443.
+    omnitrix-security-headers:
+      headers:
+        contentTypeNosniff: true                       # X-Content-Type-Options: nosniff
+        customFrameOptionsValue: "SAMEORIGIN"          # X-Frame-Options: SAMEORIGIN
+        referrerPolicy: "strict-origin-when-cross-origin"
+        # Do not leak the stack to the LAN.
+        customResponseHeaders:
+          X-Powered-By: ""
+          Server: ""
+          # Defense in depth for browsers that honour it; the API sends its own
+          # CSP, this is the floor for static/error responses.
+          Permissions-Policy: "geolocation=(), microphone=(), camera=(), interest-cohort=()"
+
+    # /api only. 100 req/s sustained per client IP, 50 request burst buffer.
+    # Sized for a dashboard polling 5 endpoints every 5s across a few operators,
+    # with headroom; it is a runaway-loop guard, not a billing meter.
+    omnitrix-api-ratelimit:
+      rateLimit:
+        average: 100
+        burst: 50
+        period: 1s
+
+    # JSON/HTML/text over the wire. Already-compressed media is skipped by
+    # Traefik automatically; SSE streams are excluded because compressing them
+    # buffers the stream and breaks the live deploy log.
+    omnitrix-compress:
+      compress:
+        excludedContentTypes:
+          - text/event-stream
+
+# -----------------------------------------------------------------------------
+# TLS / ACME — NOT ENABLED. Left here as the switch-on recipe.
+#
+# Two halves are needed; this file only holds the dynamic half.
+#
+# (1) static, in docker-compose.yml under the traefik `command:` block:
+#
+#     - --certificatesresolvers.le.acme.email=ops@example.internal
+#     - --certificatesresolvers.le.acme.storage=/etc/traefik/acme/acme.json
+#     - --certificatesresolvers.le.acme.httpchallenge=true
+#     - --certificatesresolvers.le.acme.httpchallenge.entrypoint=web
+#     # a named volume must also be mounted at /etc/traefik/acme
+#
+# (2) dynamic, here — a default certificate store plus a redirect router:
+#
+#   tls:
+#     stores:
+#       default:
+#         defaultGeneratedCert:
+#           resolver: le
+#           domain:
+#             main: omnitrix.lan
+#
+#   http:
+#     routers:
+#       omnitrix-http-redirect:
+#         rule: PathPrefix(`/`)
+#         entryPoints: [web]
+#         middlewares: [omnitrix-redirect-https]
+#         service: noop@internal
+#     middlewares:
+#       omnitrix-redirect-https:
+#         redirectScheme:
+#           scheme: https
+#           permanent: true
+#
+# Then add `traefik.http.routers.<name>.tls.certresolver=le` and
+# `tls=true` labels to api/web, and drop the HSTS line back into
+# omnitrix-security-headers.
+# -----------------------------------------------------------------------------
