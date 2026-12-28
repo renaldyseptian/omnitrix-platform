@@ -93,6 +93,7 @@ if ! lxc info $ct >/dev/null 2>&1; then
 fi
 lxc config device get $ct eth0 network >/dev/null 2>&1 || \
   lxc config device add $ct eth0 nic network=mvl0 hwaddr=00:16:3e:$mac
+lxc config device get $ct gpu gpu >/dev/null 2>&1 || lxc config device add $ct gpu gpu
 lxc start $ct 2>/dev/null || true
 sleep 3
 
@@ -197,9 +198,12 @@ step_control() {
 set -e
 export DEBIAN_FRONTEND=noninteractive
 lxc project show Omnitrix >/dev/null 2>&1 || lxc project create Omnitrix
+lxc profile show omnitrix-vm --project Omnitrix >/dev/null 2>&1 || lxc profile create omnitrix-vm --project Omnitrix
+lxc profile device add omnitrix-vm root disk pool=default size=$DASH_DISK path=/ --project Omnitrix 2>/dev/null || true
+lxc profile device add omnitrix-vm eth0 nic network=mvl0 hwaddr=00:16:3e:25:00:25 --project Omnitrix 2>/dev/null || true
 
 if ! lxc info omnitrix-dashboard --project Omnitrix >/dev/null 2>&1; then
-  lxc launch ubuntu:24.04 omnitrix-dashboard --vm --project Omnitrix
+  lxc launch ubuntu:24.04 omnitrix-dashboard --vm --project Omnitrix -p omnitrix-vm
 fi
 lxc config set omnitrix-dashboard limits.cpu $DASH_CPU --project Omnitrix
 lxc config set omnitrix-dashboard limits.memory $DASH_MEM --project Omnitrix
@@ -236,6 +240,7 @@ packages: [ca-certificates, curl, git, make]
 USEREOF
 
 lxc start omnitrix-dashboard --project Omnitrix 2>/dev/null || true
+sleep 8; lxc exec omnitrix-dashboard --project Omnitrix -- netplan apply 2>/dev/null || true
 echo "-- wait cloud-init / ssh"
 for i in \$(seq 1 60); do
   lxc exec omnitrix-dashboard --project Omnitrix -- test -f /var/lib/cloud/instance/boot-finished 2>/dev/null && break
@@ -264,6 +269,7 @@ lxc file push /etc/omnitrix/lxd-client.crt omnitrix-dashboard/opt/omnitrix-platf
 }
 lxc exec omnitrix-dashboard \$P -- bash -c 'set -e
   cd /opt/omnitrix-platform
+  chown -R 1000:1000 /opt/omnitrix-platform 2>/dev/null || true
   chmod 700 secrets/lxd && chown -R 1000:1000 secrets/lxd && chmod 640 secrets/lxd/*
   if [ ! -f .env ]; then
     cp .env.example .env
@@ -281,11 +287,13 @@ lxc exec omnitrix-dashboard \$P -- bash -c 'set -e
   docker compose config --quiet && echo "   compose VALID"
   docker compose build 2>&1 | tail -3
   docker compose up -d
+  docker rm -f prometheus >/dev/null 2>&1 || true
+  docker run -d --name prometheus --restart unless-stopped -p 9090:9090 prom/prometheus >/dev/null
   sleep 15
   docker compose ps --format "   {{.Name}} {{.Status}}"
-  docker compose run --rm --no-deps -v "\$PWD/db:/db" -w /db --entrypoint sh api -c \
+  docker compose run --rm --no-deps -e NODE_ENV=development -v "\$PWD/db:/db" -w /db --entrypoint sh api -c \
     "npm install --no-audit --no-fund --silent && npm run db:migrate" 2>&1 | tail -3
-  docker compose run --rm --no-deps -v "\$PWD/db:/db" -w /db --entrypoint sh api -c \
+  docker compose run --rm --no-deps -e NODE_ENV=development -v "\$PWD/db:/db" -w /db --entrypoint sh api -c \
     "SEED_ADMIN_PASSWORD=$SEED_ADMIN_PASSWORD npm run seed" 2>&1 | tail -3
 '
 EOF
@@ -333,7 +341,7 @@ EOF
   on "$NODE1_IP" <<EOF
 set -e
 lxc exec litellm-vm -- bash -c 'set -e
-  [ -x /opt/litellm-venv/bin/litellm ] || (python3 -m venv /opt/litellm-venv && /opt/litellm-venv/bin/pip install -q "litellm[extra_proxy]" prisma)
+  [ -x /opt/litellm-venv/bin/litellm ] || (python3 -m venv /opt/litellm-venv && /opt/litellm-venv/bin/pip install -q "litellm[extra_proxy]" "litellm[proxy]" prometheus_client prisma)
   mkdir -p /etc/litellm
 '
 lxc exec litellm-vm -- bash -c "cat > /etc/litellm/config.yaml" <<'YAML'
