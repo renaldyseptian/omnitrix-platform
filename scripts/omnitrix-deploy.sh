@@ -131,7 +131,13 @@ lxc config device show $ct 2>/dev/null | grep -q '^models:' || \
 lxc exec $ct -- bash -c "set -e
   mkdir -p $MODEL_DIR
   if [ ! -f $MODEL_DIR/$MODEL_FILE ]; then
-    cp $MODEL_SRC/*.gguf $MODEL_DIR/
+    if [ -d $MODEL_SRC ]; then
+      cp $MODEL_SRC/*.gguf $MODEL_DIR/
+    else
+      for f in $MODEL_FILE $MODEL_FILE2; do
+        echo "  unduh \$f"; curl -fsSL --retry 3 -o $MODEL_DIR/\$f $MODEL_HF_BASE/\$f
+      done
+    fi
   fi
   ls -l $MODEL_DIR | awk 'NR>1{printf \"  %-46s %.2f GB\n\", \\\$9, \\\$5/1e9}'"
 
