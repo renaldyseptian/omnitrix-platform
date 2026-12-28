@@ -5,7 +5,12 @@
 COMPOSE := docker compose
 
 .DEFAULT_GOAL := up
-.PHONY: up down logs build migrate seed psql health reset-db
+.PHONY: deploy up down logs build migrate seed psql health reset-db
+
+# One-shot deploy of everything (LXD API, workers, control VM, LiteLLM, verify).
+# Edit scripts/deploy.env first. Needs ssh access to the nodes.
+deploy:
+	./scripts/omnitrix-deploy.sh all
 
 # Start (or reconcile) the whole stack in the background.
 up:

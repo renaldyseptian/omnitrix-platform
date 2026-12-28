@@ -10,6 +10,43 @@ Scope: Traefik + Postgres + control API + web, as four containers on one bridge 
 
 ---
 
+## 0. One-shot deploy (semua dalam satu perintah)
+
+```bash
+cp scripts/deploy.env scripts/deploy.env.local   # isi IP & password node
+./scripts/omnitrix-deploy.sh all
+# atau: make deploy
+```
+
+Skrip menjalankan lima tahap berurutan, dan tiap tahap **cek dulu sebelum buat** (aman diulang):
+
+| Tahap | Yang dilakukan |
+|---|---|
+| `lxd_api` | set `core.https_address :8443`, buat & percayakan client cert di keempat node, restart daemon |
+| `workers` | node2/3/4: network `mvl0` (macvlan), container `llm-node*`, IP statis, build llama.cpp **Vulkan**, salin model ke `/opt/models`, unit systemd 256k/4 slot, start, tunggu `/health` |
+| `control` | project `Omnitrix`, VM `omnitrix-dashboard` (6 vCPU/8 GiB/100 GiB, `192.168.1.25`), Docker official, clone repo, tulis `.env` (secret di-generate), `compose build/up`, `migrate`, `seed` |
+| `litellm` | VM `litellm-vm` (`192.168.1.20`), Postgres, venv litellm + prisma, `/etc/litellm/config.yaml` (pool `qwen4` → .22/.23/.24), unit systemd, tunggu readiness |
+| `verify` | `/health` tiap worker, LiteLLM readiness, dashboard `/api/health`, daftar model, uji generate `qwen4` |
+
+Pilih tahap tertentu saja:
+
+```bash
+./scripts/omnitrix-deploy.sh workers     # hanya node2/3/4
+./scripts/omnitrix-deploy.sh control     # hanya dashboard + docker stack
+./scripts/omnitrix-deploy.sh litellm     # hanya LiteLLM
+./scripts/omnitrix-deploy.sh verify      # hanya pengecekan
+```
+
+Nilai yang diatur ada di **`scripts/deploy.env`** (IP node, `SSH_USER`/`SSH_PASS`/`SSH_KEY`,
+parent macvlan per node, nama file model, `CTX`/`PARALLEL`, `LITELLM_MASTER_KEY`,
+`REPO_URL`, ukuran VM). Salin ke `deploy.env.local` lalu sesuaikan — `deploy.env` dipakai
+sebagai nilai bawaan.
+
+Prasyarat di tiap node: Ubuntu 24.04, akses SSH dengan sudo, dan **model GGUF sudah tersedia**
+(share NFS di `/mnt/models` atau salin manual ke `/opt/models/qwen4-35b-a3b` di container).
+
+---
+
 ## 1. What runs where
 
 | Host port | Bound by | Purpose |
